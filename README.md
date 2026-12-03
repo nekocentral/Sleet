@@ -197,9 +197,12 @@ sleet INC0012345 -p mypreset "Notes"            # any preset from config.json
 sleet --new inc -t "Short description" --desc "Longer description" --assign me
 sleet --new incident -t "Short description" --set caller_id="Full Name" --set category=Network
 echo "details" | sleet --new inc -t "Title" --desc -
+sleet --new "Name of a standard change template" -t "Title" --set state=New
 ```
 
 Templates hold the fields you always set, such as caller, group, category and impact. `-m`, `--comment`, `--set` and `--assign` work as for updates and override template values. The new number is printed as a link. If ServiceNow refuses the record, `sleet` prints its error. Most of the time it doesn't refuse: the API accepts records with fields missing that the form requires, so list those under `required` in the template (see [Find fields and build templates](#find-fields-and-build-templates)).
+
+A name that is neither a template in `config.json` nor a table name is looked up as an active standard change template, by its exact name. ServiceNow fills in the change from that template. It overwrites whatever is sent along with the request that creates the change, so `sleet` sets your title, description and fields in a second request and reads them back. Without `-t`, the change keeps the template's title.
 
 `--assign` looks the user up by full name, user name or email. If a name matches more than one active user, `sleet` lists them and stops, so you can pass the user name or email instead.
 

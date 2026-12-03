@@ -1051,7 +1051,71 @@ class CreateTest(ServerTestCase):
         self.assertDies("template 'broken'", self.run_main, "--new", "broken", "-t", "T", "-y")
 
     def test_not_a_table_name(self):
-        self.assertDies("neither a template", self.run_main, "--new", "Bad-Name", "-t", "T", "-y")
+        self.assertDies("not a template", self.run_main, "--new", "Bad-Name", "-t", "T", "-y")
+
+
+class StandardChangeTest(ServerTestCase):
+    """--new with a name that is no table name creates a standard change from the template of that name."""
+
+    NAME = "Minor update on {customer} version {version}"
+
+    def setUp(self):
+        super().setUp()
+        self.server = self.serve(routes={
+            ("GET", "/api/now/table/std_change_record_producer"): FakeResponse(result=[row(sys_id="t1", name=self.NAME)]),
+            ("POST", "/api/sn_chg_rest/change/standard/t1"): FakeResponse(result=row(
+                number="CHG0000200", sys_id="c1", short_description=self.NAME, state=("Request for Change", -5))),
+            ("PATCH", "/api/now/table/change_request/c1"): echo(number="CHG0000200"),
+        })
+
+    def test_template_first_then_the_fields_on_top(self):
+        self.run_main("--new", self.NAME, "-t", "Minor update on ACME version 1.2.3", "--desc", "Details",
+                      "--set", "state=New", "-y")
+        query = self.server.api_calls("GET")[0]["params"]["sysparm_query"]
+        self.assertEqual(query, f"active=true^name={self.NAME}")
+        self.assertEqual(self.server.api_calls("POST")[0]["json"], {})       # the template overwrites what is sent here
+        self.assertEqual(self.server.api_calls("PATCH")[0]["json"], {
+            "short_description": "Minor update on ACME version 1.2.3", "description": "Details", "state": "New"})
+        self.assertIn("created  CHG0000200  from " + self.NAME, self.out)
+        self.assertIn("updated  state: New", self.out)
+
+    def test_title_is_optional(self):
+        self.run_main("--new", self.NAME, "-y")
+        self.assertEqual(len(self.server.api_calls("POST")), 1)
+        self.assertEqual(self.server.api_calls("PATCH"), [])
+
+    def test_field_not_applied_is_reported(self):
+        self.server.routes[("PATCH", "/api/now/table/change_request/c1")] = echo(state="Request for Change")
+        with self.assertRaises(SystemExit) as cm:
+            self.run_main("--new", self.NAME, "--set", "state=New", "-y")
+        self.assertEqual(cm.exception.code, 1)
+        self.assertIn("created  CHG0000200", self.out)
+        self.assertIn("state not applied", self.out)
+
+    def test_asks_before_anything_is_created(self):
+        self.patch(sleet, "ask", mock.Mock(return_value="n"))
+        self.assertDies("aborted", self.run_main, "--new", self.NAME, "-t", "T")
+        self.assertEqual(self.server.api_calls("POST"), [])
+
+    def test_unknown_name(self):
+        self.server.routes[("GET", "/api/now/table/std_change_record_producer")] = FakeResponse(result=[])
+        self.assertDies("or an active standard change template", self.run_main, "--new", "No Such Template", "-y")
+        self.assertEqual(self.server.api_calls("POST"), [])
+
+    def test_templates_not_readable(self):
+        self.server.routes[("GET", "/api/now/table/std_change_record_producer")] = FakeResponse(403, error={})
+        self.assertDies("not readable to you", self.run_main, "--new", self.NAME, "-y")
+
+    def test_same_name_twice(self):
+        self.server.routes[("GET", "/api/now/table/std_change_record_producer")] = FakeResponse(
+            result=[row(sys_id="t1", name=self.NAME), row(sys_id="t2", name=self.NAME)])
+        self.assertDies("2 active standard change templates", self.run_main, "--new", self.NAME, "-y")
+        self.assertEqual(self.server.api_calls("POST"), [])
+
+    def test_name_cannot_extend_the_query(self):
+        self.assertDies("'^' is not allowed", self.run_main, "--new", "Name^active=false", "-y")
+        self.assertDies("javascript:", self.run_main, "--new", "javascript:gs.log(1)", "-y")
+        self.assertEqual(self.server.api_calls(), [])
 
 
 # --------------------------------------------------------------------------- #
