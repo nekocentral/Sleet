@@ -922,24 +922,44 @@ def verify(a, body, res):
     return bad
 
 
+def standard_template(s, name):
+    """(sys_id, name) of the active standard change template with this exact name."""
+    if "^" in name:
+        die("--new: '^' is not allowed in a standard change template name")
+    rows = get(s, "std_change_record_producer", f"active=true^name={as_text_only(name, '--new')}", "sys_id,name",
+               soft=True)
+    if rows is None:
+        die(f"'{name}' is not a template in {CONFIG_FILE} or a table name, "
+            "and standard change templates are not readable to you")
+    if not rows:
+        die(f"'{name}' is not a template in {CONFIG_FILE}, a table name or an active standard change template")
+    if len(rows) > 1:
+        die(f"{len(rows)} active standard change templates are named '{name}' - ask an admin to rename one")
+    return rows[0]["_raw"]["sys_id"], rows[0]["name"]
+
+
 def create(s, a):
     templates = {k: v for k, v in CFG.get("templates", {}).items() if not k.startswith("_")}
     tmpl = templates.get(a.new)
     if tmpl is not None and not (isinstance(tmpl, dict) and tmpl.get("table")):
         die(f"template '{a.new}' in {CONFIG_FILE} needs a \"table\"")
     table = tmpl["table"] if tmpl else a.new
-    if not re.fullmatch(r"[a-z][a-z0-9_]*", table):
-        die(f"'{table}' is neither a template in {CONFIG_FILE} nor a table name")
+    std = None
+    if not tmpl and not re.fullmatch(r"[a-z][a-z0-9_]*", table):      # no table name: a standard change template?
+        std = standard_template(s, a.new)
+        table = "change_request"
     body = config_fields(tmpl) if tmpl else {}
     if a.title:
         body["short_description"] = a.title
     if a.desc:
         body["description"] = read_text(a.desc)
     common_fields(s, a, body)
-    if not body.get("short_description"):
+    if not body.get("short_description") and not std:   # a standard change has the template's title
         die("a new record needs a title: -t \"short description\"")
     if tmpl:
         check_required("template", a.new, tmpl, body)
+    if std:
+        return create_standard(s, a, std, body)
 
     if not tmpl:                                         # a mistyped template name would otherwise go out as a table
         print(c("33", f"no template '{a.new}' in {CONFIG_FILE} (have: {', '.join(templates) or 'none'})"
@@ -959,6 +979,22 @@ def create(s, a):
     print(c("32", "created") + f"  {cell}  state: {res.get('state') or '-'}  assigned: {res.get('assigned_to') or '-'}")
     if verify(a, body, res):
         sys.exit(1)
+
+
+def create_standard(s, a, std, body):
+    """A standard change through the Change Management API, which fills it from the template. The
+    template overwrites fields sent along with the create request, so they follow in a second one."""
+    sys_id, name = std
+    preview_confirm(a, "NEW standard change", name, body)
+    res = call(s, "POST", f"/api/sn_chg_rest/change/standard/{sys_id}", json={})
+    res = {k: v.get("value") if isinstance(v, dict) else v for k, v in res.items()} if isinstance(res, dict) else {}
+    chg = clean(str(res.get("sys_id") or ""))
+    if not chg:
+        die("unreadable response to the write: a change may or may not have been created - check before you retry")
+    t = {"number": clean(str(res.get("number") or chg)), "_raw": {"sys_id": chg}}
+    print(c("32", "created") + f"  {num_cell(t, 0, 'change_request').rstrip()}  from {name}")
+    if body:
+        patch_fields(s, a, "change_request", chg, body)
 
 
 NAME = re.compile(r"[a-z][a-z0-9_]*")
@@ -1183,7 +1219,11 @@ def update(s, a, table, sys_id, num):
         check_required("preset", a.preset[0], preset, body)
 
     preview_confirm(a, num, table, body)
+    patch_fields(s, a, table, sys_id, body)
 
+
+def patch_fields(s, a, table, sys_id, body):
+    """PATCH the fields onto a record, then check what came back."""
     fields = ",".join(["number", "state", "assigned_to"] + [k for k in body if k not in JOURNAL])
     res = call(s, "PATCH", f"/api/now/table/{table}/{sys_id}", json=body, params={
         "sysparm_input_display_value": "true",   # allows state="In Progress", assigned_to="Name"
@@ -1359,7 +1399,8 @@ def main():
                    help="print a --new template for a table, with its required fields, to paste into config.json")
     n = p.add_argument_group("create (no number)")
     n.add_argument("--new", metavar="TEMPLATE|TABLE",
-                   help="create a record from a config template (e.g. inc) or a table (e.g. incident)")
+                   help="create a record from a config template (e.g. inc) or a table (e.g. incident), "
+                        "or a standard change from its template's name")
     n.add_argument("-t", "--title", metavar="TEXT", help="short description of the new record")
     n.add_argument("--desc", metavar="TEXT", help="description of the new record; '-' reads stdin")
     w = p.add_argument_group("write (needs a number; -m/--comment/--set/--assign also work with --new)")
